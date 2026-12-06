@@ -259,8 +259,13 @@ def discover() -> list[dict]:
     for path in claude_dirs:
         if os.path.isdir(path) and not path.endswith((".json", ".backup")):
             profiles.append(claude_profile(path))
+    # An alternate codex home without a stored login is scaffolding the CLI left behind
+    # (any run with CODEX_HOME set creates the whole directory), not an account.
     for path in [os.path.join(HOME, ".codex")] + sorted(glob.glob(os.path.join(HOME, ".codex-*"))):
-        if os.path.isdir(path):
+        if os.path.isdir(path) and (
+            path == os.path.join(HOME, ".codex")
+            or os.path.exists(os.path.join(path, "auth.json"))
+        ):
             profiles.append(codex_profile(path))
     return profiles
 

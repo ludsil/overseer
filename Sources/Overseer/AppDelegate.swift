@@ -42,6 +42,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         showWindowOnFirstLaunch()
+        // Dev-only: the notice banner otherwise needs a real failed login to appear.
+        if ProcessInfo.processInfo.arguments.contains("--preview-notice") {
+            loginNotice = "Claude login for you@example.com did not complete - the "
+                + "Terminal window has the reason."
+        }
         if ProcessInfo.processInfo.arguments.contains("--preview") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 NSApp.activate(ignoringOtherApps: true)
@@ -121,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func apply(_ profiles: [UsageProfile]) {
+        recordAccountMoves(profiles)
         let values = profiles.map { profile -> String in
             let percent = profile.limits.compactMap(\.percent).max()
             return percent.map { String(Int($0)) } ?? "—"
@@ -179,18 +185,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        addProfileRegion(profileStack, to: outerStack)
-        if let loginNotice {
-            let notice = textLabel(
-                loginNotice,
-                font: .systemFont(ofSize: 11, weight: .medium),
-                color: UsageFormatting.color(for: "warning")
-            )
-            notice.maximumNumberOfLines = 3
-            notice.lineBreakMode = .byWordWrapping
-            notice.preferredMaxLayoutWidth = 388
-            addFullWidth(notice, to: outerStack, height: 42)
+        // A login problem is about the app, not about whichever profile happens to be listed
+        // last, so it banners at the top - and it stays only until read: one Dismiss removes it.
+        if loginNotice != nil {
+            addFullWidth(loginNoticeRow(), to: outerStack, height: 42)
+            addSeparator(to: outerStack)
         }
+        addProfileRegion(profileStack, to: outerStack)
         addSeparator(to: outerStack)
         addFullWidth(statusAndRefreshRow(), to: outerStack, height: 25)
 
@@ -223,9 +224,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return controller
     }
 
+    private let slotAccountsKey = "OverseerSlotAccounts"
+
+    /// Slots are directories and accounts move between them - Make active, a fresh login, the
+    /// browser's live claude.ai session deciding an identity. Every one of those is legitimate,
+    /// but none of them should be silent: a row that names a different account than it did
+    /// yesterday reads as data loss. So each slot's last-seen account is remembered, and for
+    /// two days after it changes the row says who was there before.
+    private func recordAccountMoves(_ profiles: [UsageProfile]) {
+        var records = UserDefaults.standard.dictionary(forKey: slotAccountsKey) ?? [:]
+        for profile in profiles where profile.engine == .claude {
+            guard let email = profile.email else { continue }
+            var record = records[profile.directory] as? [String: Any] ?? [:]
+            if let previous = record["email"] as? String,
+               previous.lowercased() != email.lowercased() {
+                record["movedFrom"] = previous
+                record["movedAt"] = Date().timeIntervalSince1970
+            }
+            record["email"] = email
+            records[profile.directory] = record
+        }
+        UserDefaults.standard.set(records, forKey: slotAccountsKey)
+    }
+
+    private func accountMove(for directory: String) -> (from: String, at: TimeInterval)? {
+        guard let record = UserDefaults.standard.dictionary(forKey: slotAccountsKey)?[directory]
+                as? [String: Any],
+              let from = record["movedFrom"] as? String,
+              let at = record["movedAt"] as? Double,
+              Date().timeIntervalSince1970 - at < 48 * 3600 else { return nil }
+        return (from, at)
+    }
+
     private func addProfile(_ profile: UsageProfile, to stack: NSStackView) {
         addFullWidth(profileHeader(profile), to: stack, height: 19)
         stack.setCustomSpacing(7, after: stack.arrangedSubviews.last!)
+
+        if let move = accountMove(for: profile.directory) {
+            let age = UsageFormatting.ageDescription(move.at) ?? ""
+            let label = textLabel(
+                "account changed · was \(move.from) · \(age)",
+                font: .systemFont(ofSize: 11, weight: .regular),
+                color: UsageFormatting.secondaryText
+            )
+            label.toolTip = "The account mounted on this profile changed - via Make active, a "
+                + "login, or a tool outside the app. Overseer never moves accounts on its own. "
+                + "This note disappears after two days."
+            addFullWidth(label, to: stack, height: 14)
+        }
 
         // Auth problems ride along in the header next to the account they belong to; anything
         // else still gets its own line.
@@ -420,7 +466,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         + "Your browser's live claude.ai session decided - retry from a private "
                         + "window, or switch accounts on claude.ai first."
                 case .failure:
-                    self.loginNotice = "Login did not complete."
+                    let who = email ?? URL(fileURLWithPath: directory).lastPathComponent
+                    self.loginNotice = "Claude login for \(who) did not complete - the Terminal "
+                        + "window has the reason."
                 }
                 self.refresh()
             }
@@ -609,6 +657,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    private func loginNoticeRow() -> NSView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+
+        let icon = NSImageView(image: NSImage(
+            systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Warning"
+        ) ?? NSImage())
+        icon.contentTintColor = UsageFormatting.color(for: "warning")
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        row.addArrangedSubview(icon)
+
+        let label = textLabel(
+            loginNotice ?? "",
+            font: .systemFont(ofSize: 11, weight: .medium),
+            color: UsageFormatting.color(for: "warning")
+        )
+        label.maximumNumberOfLines = 3
+        label.lineBreakMode = .byWordWrapping
+        label.preferredMaxLayoutWidth = 300
+        row.addArrangedSubview(label)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+
+        let dismiss = NSButton(
+            title: "Dismiss", target: self, action: #selector(dismissLoginNotice)
+        )
+        dismiss.bezelStyle = .rounded
+        dismiss.controlSize = .small
+        dismiss.font = .systemFont(ofSize: 11, weight: .medium)
+        row.addArrangedSubview(dismiss)
+        return row
+    }
+
+    @objc private func dismissLoginNotice() {
+        loginNotice = nil
+        updatePopoverContent()
     }
 
     private func profileHeader(_ profile: UsageProfile) -> NSView {

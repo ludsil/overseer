@@ -23,10 +23,10 @@ final class UsageCollector {
         for directory in profileDirectories(prefix: ".claude") {
             profiles.append(claudeProfile(directory: directory))
         }
-        for directory in profileDirectories(prefix: ".codex") {
+        for directory in profileDirectories(prefix: ".codex") where hasStoredLogin(directory, base: ".codex") {
             profiles.append(codexProfile(directory: directory))
         }
-        for directory in profileDirectories(prefix: ".grok") {
+        for directory in profileDirectories(prefix: ".grok") where hasStoredLogin(directory, base: ".grok") {
             profiles.append(grokProfile(directory: directory))
         }
         return annotateSameAccount(profiles)
@@ -51,6 +51,21 @@ final class UsageCollector {
             }
         }
         return annotated
+    }
+
+    /// Codex and Grok scaffold a full home directory on ANY run against a nonexistent one -
+    /// even a login probe like `GROK_HOME=~/.grok-2 grok models` - so an alternate home
+    /// without a stored login is leftover scaffolding, not an account, and showing it adds a
+    /// phantom "not logged in" row. The base home stays visible even logged out: it is where
+    /// a login would land. Claude slots are not filtered - they are created and removed
+    /// deliberately through this app, so an empty one is a real thing to show.
+    private func hasStoredLogin(_ directory: String, base: String) -> Bool {
+        let baseDirectory = (home as NSString).appendingPathComponent(base)
+        if URL(fileURLWithPath: directory).standardized.path
+            == URL(fileURLWithPath: baseDirectory).standardized.path { return true }
+        return fileManager.fileExists(
+            atPath: (directory as NSString).appendingPathComponent("auth.json")
+        )
     }
 
     private func profileDirectories(prefix: String) -> [String] {
