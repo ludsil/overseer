@@ -354,7 +354,12 @@ def render_swiftbar(profiles: list[dict]) -> None:
             note = "last codex run" if profile["engine"] == "codex" else "cached"
             print(f"  {note} · {ago(profile['observed'])} | font=Menlo size=11 color={GRAY}")
         if profile["engine"] == "claude" and profile["error"]:
-            cmd = (f"CLAUDE_CONFIG_DIR={profile['dir']} claude -p 'Reply with exactly: OK' --model haiku")
+            # `bash -lc` sources the user's profile, which may export an API key or
+            # token; those outrank the profile's subscription OAuth, so without the
+            # env -u prefix this "refresh" bills the API, fails with "Credit balance
+            # is too low", and refreshes nothing (2026-12-03).
+            cmd = ("env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN "
+                   f"CLAUDE_CONFIG_DIR={profile['dir']} claude -p 'Reply with exactly: OK' --model haiku")
             print(f"  Refresh this profile | bash=/bin/bash param1=-lc param2=\"{cmd}\" "
                   f"terminal=false refresh=true font=Menlo size=11")
         print("---")

@@ -9,18 +9,24 @@
 # so every section is headed by the dir's CURRENT account, read live from its config.
 set -uo pipefail
 
+# Printed refresh hints must not re-run the 2026-12-03 bug: an ANTHROPIC_API_KEY (or
+# token) in the shell env outranks the profile's subscription OAuth, so the "refresh"
+# run bills the API, fails with "Credit balance is too low", and refreshes nothing.
+# Keep this prefix in every command this script tells a human (or agent) to paste.
+NOAUTHENV="env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN"
+
 report() {
   DIR="${1/#\~/$HOME}"
   if [ "$DIR" = "$HOME/.claude" ]; then
     SVC="Claude Code-credentials"
     CFG="$HOME/.claude.json"
     ROLE=" · DEFAULT (plain claude / any tool without CLAUDE_CONFIG_DIR bills here)"
-    REFRESH="claude -p 'Reply with exactly: OK' --model haiku"
+    REFRESH="$NOAUTHENV claude -p 'Reply with exactly: OK' --model haiku"
   else
     SVC="Claude Code-credentials-$(printf '%s' "$DIR" | shasum -a 256 | cut -c1-8)"
     CFG="$DIR/.claude.json"
     ROLE=""
-    REFRESH="CLAUDE_CONFIG_DIR=$DIR claude -p 'Reply with exactly: OK' --model haiku"
+    REFRESH="$NOAUTHENV CLAUDE_CONFIG_DIR=$DIR claude -p 'Reply with exactly: OK' --model haiku"
   fi
   EMAIL=$(python3 -c "import json;print(json.load(open('$CFG'))['oauthAccount']['emailAddress'])" 2>/dev/null || echo "no account recorded")
   echo "== $DIR · $EMAIL$ROLE"
