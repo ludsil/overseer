@@ -59,21 +59,34 @@ started, a worker keeps the credentials it started with — a later swap can't m
   -p "PROMPT" --model fable > /path/out.md 2>/path/err.log   # lowest session %, ties by weekly_all
 ```
 
-- **Exit 42 = the worker was REFUSED** (limit / not logged in). The bare CLI exits 0 in
-  that case with the refusal as its only stdout — never trust a worker's exit code or a
-  non-empty output file without this wrapper (or an equivalent content check); a
-  one-line output file that reads "You've hit your session limit…" is a failed run.
+- **Exit 42 = the worker was REFUSED** (limit / not logged in / API-key or billing
+  error). The bare CLI exits 0 in all those cases with the refusal as its only stdout —
+  never trust a worker's exit code or a non-empty output file without this wrapper (or an
+  equivalent content check); a one-line output file that reads "You've hit your session
+  limit…" or "Credit balance is too low" is a failed run.
   Exit 64 = account not found on any dir / no usable profile for `@freshest`.
 - Routing is reported on stderr; worker stdout passes through untouched. It handles the
   default-dir rule itself (runs with the env var UNSET when the account is mounted there).
+- **It strips API-key/token env vars from the worker** (2026-12-03) and names them on
+  stderr. `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` (and the
+  Bedrock/Vertex/base-URL switches) OUTRANK a profile's subscription OAuth: one
+  `export ANTHROPIC_API_KEY=…` in `~/.zshrc` turns every worker into an API-billed run.
+  `apiKeyHelper` in `settings.json` does the same and canNOT be stripped from the env —
+  run-on.sh warns if it finds one.
 
 **Raw per-directory launch** (the underlying mechanism — use only when you have read the
 dir's identity in the same breath):
 
 ```bash
-CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude -p "PROMPT" \
+env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
+  CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude -p "PROMPT" \
   --model claude-opus-5 > /path/out.md 2>/path/err.log
 ```
+
+- **Keep the `env -u …` prefix on every raw launch.** Without it an inherited API key
+  wins over the profile's subscription OAuth and the run bills the API (or dies on
+  "Credit balance is too low") while *looking* like it used the sub. `run-on.sh` does
+  this for you — prefer it.
 
 - `--model` verified working in CLI v2.1.231: `claude-opus-5`, `fable`, `haiku`, `sonnet`. Use `fable` for design/large-planning workers (vision + judgment), `claude-opus-5` for judgment-tier fan-out, `haiku` for mechanical.
 - Workers that edit files: `cd` into a dedicated git worktree first and add `--permission-mode acceptEdits` (or `--dangerously-skip-permissions` for trusted throwaway work).
@@ -82,12 +95,17 @@ CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude -p "PROMPT" \
 **Preflight a profile before any fleet** (~10s, near-zero cost):
 
 ```bash
-CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude -p "Reply with exactly: OK" --model haiku
+env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
+  CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude -p "Reply with exactly: OK" --model haiku
 ```
 
-`Not logged in · Please run /login` means the profile needs a one-time interactive login: run `CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude` in a terminal, then `/login` with that sub's account. Tokens auto-refresh afterward. A reply like `You've hit your weekly limit · resets <date>` means auth is FINE but that sub has no headroom — route its work to codex or another profile until the stated reset.
+`Credit balance is too low` (often with a stderr line about "claude.ai connectors are
+disabled because ANTHROPIC_API_KEY or another auth source is set and takes precedence
+over your claude.ai login") means the preflight did NOT use the subscription at all —
+an API key/token leaked in from the shell. Re-run with the `env -u` prefix above; it is
+not a capacity signal. `Not logged in · Please run /login` means the profile needs a one-time interactive login: run `CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude` in a terminal, then `/login` with that sub's account. Tokens auto-refresh afterward. A reply like `You've hit your weekly limit · resets <date>` means auth is FINE but that sub has no headroom — route its work to codex or another profile until the stated reset.
 
-**Codex worker:** use the recipe in orchestrating-subagents verbatim (`codex exec --skip-git-repo-check -c tools.web_search=true -o out.md "PROMPT" < /dev/null`). **Always close stdin with `< /dev/null` when launching from an agent's background shell**: with a non-TTY stdin that stays open (a harness pipe), `codex exec` prints `Reading additional input from stdin...` and blocks forever before doing any work — the run looks alive but never starts (a repeatedly-reproduced failure mode). A terminal launch has a TTY and doesn't need it, but the suffix is harmless there — keep it unconditionally. If a run seems stuck, `tail` its log for that exact line: kill and relaunch with stdin closed. For a second Codex account, prefix with `CODEX_HOME=$HOME/.codex-2` AND set `cli_auth_credentials_store = "file"` in that home's `config.toml` before logging in — Codex's Keychain mode is shared across homes, so only file mode (`auth.json` inside the home) isolates accounts.
+**Codex worker:** use the recipe in orchestrating-subagents verbatim (`codex exec --skip-git-repo-check -c tools.web_search=true -o out.md "PROMPT" < /dev/null`). **Always close stdin with `< /dev/null` when launching from an agent's background shell**: with a non-TTY stdin that stays open (a harness pipe), `codex exec` prints `Reading additional input from stdin...` and blocks forever before doing any work — the run looks alive but never starts (a repeatedly-reproduced failure mode). A terminal launch has a TTY and doesn't need it, but the suffix is harmless there — keep it unconditionally. If a run seems stuck, `tail` its log for that exact line: kill and relaunch with stdin closed. For a second Codex account, prefix with `CODEX_HOME=$HOME/.codex-2` AND set `cli_auth_credentials_store = "file"` in that home's `config.toml` before logging in — Codex's Keychain mode is shared across homes, so only file mode (`auth.json` inside the home) isolates accounts. Codex has the same env-override hazard as Claude: if `OPENAI_API_KEY` is exported, `codex exec` can bill the API key instead of the ChatGPT-plan login — prefix worker launches with `env -u OPENAI_API_KEY` (and `env -u XAI_API_KEY` for `grok`) for the same reason the Claude recipes carry `env -u ANTHROPIC_API_KEY` (2026-12-03; the Claude half is verified, the Codex/Grok half is the same mechanism and is UNVERIFIED — the prefix is harmless either way).
 
 **Grok worker** (Grok Build CLI, verified on v1.0.5 with an X Premium+ sub):
 
@@ -205,6 +223,8 @@ Fleet discipline built on it:
 | Mistake | Reality |
 |---|---|
 | `ant auth login --profile`, `ANTHROPIC_PROFILE`, `ANTHROPIC_API_KEY` for switching subs | Do not exist / wrong layer. Subscription auth = profile dir + `CLAUDE_CONFIG_DIR` env var. Nothing else. |
+| Launching a worker from a shell that inherits `ANTHROPIC_API_KEY` | The key OUTRANKS the profile's subscription OAuth: the worker bills the API (or returns the single line "Credit balance is too low") and never touches the sub. `~/.zshrc` exporting it is enough; any interactive/login shell then poisons every launch. Use `run-on.sh`, which strips it, or prefix raw launches with `env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN`. (2026-12-03) |
+| Reading "Credit balance is too low" as "this sub is out of quota" | It is an AUTH-ROUTING failure, not a capacity signal — the subscription was never consulted. Check for a leaked key/token (or `apiKeyHelper` in `settings.json`) before rerouting the fleet. (2026-12-03) |
 | Expecting Agent/Workflow subagents to use another sub | In-session subagents always bill the session's own sub. Only Bash-launched CLI workers with the env var spread load. |
 | Launching a fleet on an unverified profile | Preflight first; "Not logged in" replies waste the whole wave. |
 | Parallel editing workers sharing one cwd | They collide. One git worktree per editing worker. |

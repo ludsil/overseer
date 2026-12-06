@@ -13,10 +13,14 @@
 #
 # Exit codes:
 #   0   worker ran and produced real output
-#   42  worker was REFUSED (session/usage limit or not logged in) — the CLI exits 0 in
-#       this case with the error as its only stdout, so callers must not trust exit
-#       codes alone; this wrapper does the content check so orchestrators don't have to
+#   42  worker was REFUSED (session/usage limit, not logged in, or an API-key/billing
+#       error such as "Credit balance is too low") — the CLI exits 0 in all of these
+#       cases with the error as its only stdout, so callers must not trust exit codes
+#       alone; this wrapper does the content check so orchestrators don't have to
 #   64  account not found on any profile dir / no usable profile for @freshest
+#
+# The worker is launched with API-key/token env vars UNSET (see "Auth hygiene" below):
+# they outrank the profile's subscription OAuth and would bill the API instead.
 #
 # Routing is reported on stderr; worker stdout passes through untouched.
 set -uo pipefail
@@ -84,21 +88,50 @@ fi
 # Re-verify at the last instant, then exec immediately (the whole point of this script).
 [ "$(email_of "$DIR")" = "$ACCOUNT" ] || { echo "run-on: $DIR rotated away from $ACCOUNT mid-dispatch; rerun" >&2; exit 64; }
 
+# --- Auth hygiene (2026-12-03) -----------------------------------------------
+# The whole point of this script is to bill a SUBSCRIPTION on a chosen profile.
+# An API key or token in the ENVIRONMENT outranks the profile's OAuth login, so a
+# single `export ANTHROPIC_API_KEY=…` anywhere in the user's shell rc silently
+# re-routes every worker to API billing: stderr says "claude.ai connectors are
+# disabled because ANTHROPIC_API_KEY or another auth source is set and takes
+# precedence over your claude.ai login", stdout is the one line "Credit balance is
+# too low", and the CLI still exits 0. Strip every such override for the worker.
+# (Values are never read, printed or logged here — only variable NAMES.)
+AUTH_OVERRIDES="ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN
+ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_BASE_URL ANTHROPIC_BEDROCK_BASE_URL
+ANTHROPIC_VERTEX_BASE_URL AWS_BEARER_TOKEN_BEDROCK CLAUDE_CODE_USE_BEDROCK
+CLAUDE_CODE_USE_VERTEX"
+CLEAN_ENV=(env)
+STRIPPED=""
+for v in $AUTH_OVERRIDES; do
+  CLEAN_ENV+=(-u "$v")
+  [ -n "${!v:-}" ] && STRIPPED="$STRIPPED $v"
+done
+[ -n "$STRIPPED" ] && echo "run-on: unsetting$STRIPPED for the worker — subscription OAuth on $DIR must win (values not read/logged)" >&2
+
+# apiKeyHelper lives in settings.json, not the env, so it cannot be stripped here.
+for s in "$DIR/settings.json" "$DIR/settings.local.json"; do
+  [ -f "$s" ] && grep -q '"apiKeyHelper"' "$s" 2>/dev/null \
+    && echo "run-on: WARNING: apiKeyHelper is set in $s — it also outranks subscription OAuth and env-stripping cannot remove it; delete that key if workers report billing errors" >&2
+done
+
 OUT=$(mktemp)
 trap 'rm -f "$OUT"' EXIT
 if [ "$DIR" = "$HOME/.claude" ]; then
   # NEVER set CLAUDE_CONFIG_DIR to the default dir — it forks the profile's identity
   # onto a hash-suffixed Keychain item (lost a login on 2026-08-16).
-  claude "$@" | tee "$OUT"
+  "${CLEAN_ENV[@]}" claude "$@" | tee "$OUT"
 else
-  CLAUDE_CONFIG_DIR="$DIR" claude "$@" | tee "$OUT"
+  "${CLEAN_ENV[@]}" CLAUDE_CONFIG_DIR="$DIR" claude "$@" | tee "$OUT"
 fi
 STATUS=${PIPESTATUS[0]}
 
-# The CLI exits 0 when a worker dies on a limit, with the refusal as its only output.
+# The CLI exits 0 when a worker dies on a limit OR on a billing/auth error, with the
+# refusal as its only output. Both classes must surface as 42 (2026-12-03: an API-key
+# "Credit balance is too low" run slipped through as a silent exit 0).
 if [ "$(wc -c <"$OUT")" -lt 600 ] \
-  && grep -qE "You('|’)ve (hit|reached) your .*limit|Not logged in|usage limit" "$OUT"; then
-  echo "run-on: REFUSED on $DIR ($ACCOUNT) — limit or login; route elsewhere or wait for the printed reset" >&2
+  && grep -qiE "You('|’)ve (hit|reached) your .*limit|Not logged in|usage limit|Credit balance is too low|credit balance|invalid (api key|x-api-key)|authentication_error|invalid_(grant|request_error)|OAuth token (has )?expired|Please run /login|API Error: (400|401|402|403|429)" "$OUT"; then
+  echo "run-on: REFUSED on $DIR ($ACCOUNT) — limit, login or BILLING/auth error; see worker output above. If it mentions credit balance or an API key, an auth env var or apiKeyHelper outranked the subscription login." >&2
   exit 42
 fi
 exit "$STATUS"
