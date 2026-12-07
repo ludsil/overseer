@@ -73,9 +73,10 @@ already shown elsewhere is tagged `duplicate`, since it adds no quota of its own
 ## Sharing usage keys
 
 **Manage Claude accounts → Copy usage keys** copies each account's *short-lived access
-token* — never the rotating refresh token — as plain text: a short note on what the keys
-are and how to use them (`CLAUDE_CODE_OAUTH_TOKEN=<key> claude …`), then one labeled block
-per account with its plan and expiry. Paste it to another machine or straight to an agent.
+token* — never the rotating refresh token — as plain text meant for someone who has just run
+out of Claude and has no assistant left to ask: one labeled block per account (plan and
+expiry), each holding a single line to paste into a terminal. That line relaunches Claude
+Code on the shared account and reopens the last conversation in that folder.
 
 A key works until it expires (about 8–12h) and can't renew itself, so it can never
 invalidate your own login. It is also unprotected: anyone holding the text can use those
